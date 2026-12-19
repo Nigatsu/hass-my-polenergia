@@ -23,7 +23,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     CONF_IMPORT_PRICE,
-    CONNECTION_RETRY_INTERVAL,
+    CONNECTION_RETRY_INITIAL,
+    CONNECTION_RETRY_MAX_DOUBLINGS,
     CURRENCY_PLN,
     DEFAULT_IMPORT_PRICE,
     DOMAIN,
@@ -84,6 +85,9 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         # with. Compared on an options update: cost is kWh x price, so a rate
         # change only reaches the dashboard if the stored months are rebuilt.
         self.imported_prices: dict[str, float] = price_options(config_entry.options)
+        # Consecutive polls that failed because Polenergia was unreachable;
+        # drives the retry back-off in _connection_failed.
+        self.connection_failures = 0
 
         super().__init__(
             hass,
@@ -130,12 +134,16 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
             ) from err
 
     def _connection_failed(self, err: Exception) -> UpdateFailed:
-        """An ``UpdateFailed`` for an unreachable Polenergia, retried early.
+        """An ``UpdateFailed`` for an unreachable Polenergia, with back-off.
 
-        ``retry_after`` only applies to scheduled refreshes; during setup HA's own
-        ``ConfigEntryNotReady`` back-off (5 s doubling, capped at 10 min) is used.
+        The retry waits 1 h, then doubles per consecutive failure, never longer
+        than the scan interval. ``retry_after`` only applies to scheduled
+        refreshes; during setup HA's own ``ConfigEntryNotReady`` back-off
+        (5 s doubling, capped at 10 min) is used instead.
         """
-        retry = CONNECTION_RETRY_INTERVAL
+        doublings = min(self.connection_failures, CONNECTION_RETRY_MAX_DOUBLINGS)
+        self.connection_failures += 1
+        retry = CONNECTION_RETRY_INITIAL * 2**doublings
         if self.update_interval is not None:
             retry = min(retry, self.update_interval)
         _LOGGER.info(
@@ -181,6 +189,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
 
         self._async_remove_stale_devices(data)
         self._async_update_repair_issues(data)
+        self.connection_failures = 0
 
         return {"data": data}
 

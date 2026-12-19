@@ -94,6 +94,11 @@
     }
   },
   "entity": {
+    "button": {
+      "refresh": {
+        "name": "Check now"
+      }
+    },
     "sensor": {
       "last_month_consumption": {
         "name": "Last Month Consumption"
@@ -130,7 +135,7 @@
       "message": "Could not re-authenticate with Polenergia. Please check your credentials."
     },
     "cannot_connect": {
-      "message": "Polenergia is unreachable: {error}. This is a problem on the Polenergia side, not with your credentials; Home Assistant will retry automatically."
+      "message": "Polenergia is unreachable: {error}. This is a problem on the Polenergia side, not with your credentials; Home Assistant will retry automatically (after 1 h, then less often), or press \"Check now\" on the meter."
     },
     "api_error": {
       "message": "The Polenergia API returned an error: {error}"
@@ -146,6 +151,9 @@
     },
     "no_statistics_to_clear": {
       "message": "No Polenergia statistics were found to clear."
+    },
+    "manual_refresh_failed": {
+      "message": "Checking Polenergia failed: {error}"
     }
   },
   "issues": {

@@ -285,10 +285,37 @@ async def test_connection_error_during_fetch_fails_update(
     with pytest.raises(UpdateFailed) as exc_info:
         await coord._async_update_data()
 
-    # Retried after 30 min, not after the full 24 h scan interval.
-    assert exc_info.value.retry_after == 30 * 60
+    # Retried after 1 h, not after the full 24 h scan interval.
+    assert exc_info.value.retry_after == 60 * 60
     assert exc_info.value.translation_key == "cannot_connect"
     assert exc_info.value.translation_placeholders == {"error": "down"}
+
+
+async def test_connection_retry_backs_off_and_resets(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """Consecutive outages wait 1, 2, 4, 8, 16 h, then the 24 h scan interval."""
+    mock_config_entry.add_to_hass(hass)
+    good = mock_client.get_all_data.return_value
+    mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    waits = []
+    for _ in range(7):
+        with pytest.raises(UpdateFailed) as exc_info:
+            await coord._async_update_data()
+        waits.append(exc_info.value.retry_after / 3600)
+    assert waits == [1, 2, 4, 8, 16, 24, 24]
+
+    mock_client.get_all_data.side_effect = None
+    mock_client.get_all_data.return_value = good
+    await coord._async_update_data()
+    assert coord.connection_failures == 0
+
+    mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+    assert exc_info.value.retry_after == 60 * 60
 
 
 async def test_connection_retry_never_exceeds_scan_interval(

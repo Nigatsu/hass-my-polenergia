@@ -94,6 +94,11 @@
     }
   },
   "entity": {
+    "button": {
+      "refresh": {
+        "name": "Sprawdź teraz"
+      }
+    },
     "sensor": {
       "last_month_consumption": {
         "name": "Zużycie za ostatni miesiąc"
@@ -130,7 +135,7 @@
       "message": "Nie udało się ponownie zalogować do Polenergii. Sprawdź dane logowania."
     },
     "cannot_connect": {
-      "message": "Polenergia jest niedostępna: {error}. To problem po stronie Polenergii, a nie z danymi logowania; Home Assistant ponowi próbę automatycznie."
+      "message": "Polenergia jest niedostępna: {error}. To problem po stronie Polenergii, a nie z danymi logowania; Home Assistant ponowi próbę automatycznie (po 1 h, potem rzadziej) lub naciśnij „Sprawdź teraz” na liczniku."
     },
     "api_error": {
       "message": "API Polenergii zwróciło błąd: {error}"
@@ -146,6 +151,9 @@
     },
     "no_statistics_to_clear": {
       "message": "Nie znaleziono żadnych statystyk Polenergii do usunięcia."
+    },
+    "manual_refresh_failed": {
+      "message": "Sprawdzenie Polenergii nie powiodło się: {error}"
     }
   },
   "issues": {
