@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.9.0](https://github.com/Nigatsu/hass-my-polenergia/compare/v1.8.0...v1.9.0) (2026-12-19)
+
+
+### Features
+
+* back off connection retries from 1 h and add a Check now button ([f73506b](https://github.com/Nigatsu/hass-my-polenergia/commit/f73506b2bd70bd3cd5734a662f4ed3ae4a9971ca))
+
+
+### Bug Fixes
+
+* keep rebuild sums continuous, clear every stream, fetch readings once ([379a763](https://github.com/Nigatsu/hass-my-polenergia/commit/379a763880b94649251da04fe2238d7a0c495c60))
+* log in before statistics fetches, keep late months, serialise logins ([07b3831](https://github.com/Nigatsu/hass-my-polenergia/commit/07b38312106236e5752ec06c040944bd6163903d))
+* treat Polenergia outages as connection errors, not failed logins ([e447033](https://github.com/Nigatsu/hass-my-polenergia/commit/e447033c63596d8082766b30619d4661665835a0))
+
 ## [1.8.0](https://github.com/Nigatsu/hass-my-polenergia/compare/v1.7.0...v1.8.0) (2026-09-20)
 
 
