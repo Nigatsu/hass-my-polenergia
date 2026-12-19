@@ -33,7 +33,7 @@
     },
     "error": {
       "invalid_auth": "Invalid authentication credentials",
-      "cannot_connect": "Unable to connect to Polenergia API",
+      "cannot_connect": "Cannot reach the Polenergia servers. The service may be down; please try again later.",
       "no_customer_numbers": "No customer numbers found for this account",
       "no_access_token": "Authentication succeeded but no access token was returned",
       "unknown": "Unexpected error occurred"
@@ -130,7 +130,7 @@
       "message": "Could not re-authenticate with Polenergia. Please check your credentials."
     },
     "cannot_connect": {
-      "message": "Could not reach the Polenergia API: {error}"
+      "message": "Polenergia is unreachable: {error}. This is a problem on the Polenergia side, not with your credentials; Home Assistant will retry automatically."
     },
     "api_error": {
       "message": "The Polenergia API returned an error: {error}"

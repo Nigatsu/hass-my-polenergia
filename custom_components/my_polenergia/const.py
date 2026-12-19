@@ -26,6 +26,9 @@ def import_price_key(zone: str | None) -> str:
 # Data update interval
 DEFAULT_SCAN_INTERVAL = timedelta(hours=24)
 MIN_SCAN_INTERVAL = timedelta(minutes=15)
+# After a failed poll (Polenergia unreachable), try again this soon rather than
+# waiting out the full scan interval. Capped at the scan interval itself.
+CONNECTION_RETRY_INTERVAL = timedelta(minutes=30)
 
 # Pricing
 DEFAULT_IMPORT_PRICE = 0.95  # PLN/kWh — placeholder, user must set

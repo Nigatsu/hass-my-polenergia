@@ -22,6 +22,7 @@ from .const import (
     USER_AGENT,
 )
 from .errors import (
+    PolEnergiaAPIError,
     PolEnergiaAuthorizationError,
     PolEnergiaConnectionError,
 )
@@ -30,7 +31,28 @@ _LOGGER = logging.getLogger(__name__)
 
 # Per-request timeout. Applied to individual requests rather than the session,
 # because an injected HA-managed session is not ours to configure.
-_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_REQUEST_TIMEOUT_SECONDS = 30
+_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS)
+
+_AUTH_HOST = urlparse(AUTH_LOGIN_URL).hostname
+_API_HOST = urlparse(API_BASE_URL).hostname
+
+
+def _timeout_message(host: str | None) -> str:
+    """Describe a request that got no answer at all.
+
+    aiohttp signals its ``total`` timeout with a bare ``TimeoutError`` whose
+    message is empty, so the host has to be named here or the user sees nothing.
+    """
+    return (
+        f"{host} did not respond within {_REQUEST_TIMEOUT_SECONDS} s "
+        "(Polenergia service appears to be down)"
+    )
+
+
+def _http_error_message(host: str | None, status: int, reason: str | None) -> str:
+    """Describe an HTTP error status without echoing the request URL (it may carry PII)."""
+    return f"{host} returned HTTP {status} {reason or ''}".rstrip()
 
 
 class PolEnergiaConnector:
@@ -131,7 +153,11 @@ class PolEnergiaConnector:
                 timeout=_REQUEST_TIMEOUT,
             ) as response:
                 if response.status != 200:
-                    raise PolEnergiaAuthorizationError(f"Login page returned {response.status}")
+                    # The login page never depends on the credentials, so any
+                    # error here is the server's, not the user's.
+                    raise PolEnergiaConnectionError(
+                        _http_error_message(_AUTH_HOST, response.status, response.reason)
+                    )
                 html = await response.text()
                 csrf_token = self._extract_csrf_token(html)
 
@@ -169,12 +195,18 @@ class PolEnergiaConnector:
                     raise PolEnergiaAuthorizationError(f"OAuth error: {error}")
                 raise PolEnergiaAuthorizationError("Could not obtain authorization code")
 
+        except TimeoutError as err:
+            raise PolEnergiaConnectionError(_timeout_message(_AUTH_HOST)) from err
         except aiohttp.ClientError as err:
-            raise PolEnergiaConnectionError(f"Connection failed: {err}") from err
-        except PolEnergiaAuthorizationError:
+            raise PolEnergiaConnectionError(f"Cannot reach {_AUTH_HOST}: {err}") from err
+        except (PolEnergiaAuthorizationError, PolEnergiaConnectionError):
             raise
         except Exception as err:
-            raise PolEnergiaAuthorizationError(f"Authentication failed: {err}") from err
+            # Not evidence of a wrong password: reporting it as one would start
+            # HA's reauth flow and stop all retries.
+            raise PolEnergiaAPIError(
+                f"Unexpected response from {_AUTH_HOST}: {type(err).__name__}: {err}"
+            ) from err
 
     async def _exchange_code_for_token(
         self, session: aiohttp.ClientSession, auth_code: str
@@ -197,6 +229,10 @@ class PolEnergiaConnector:
                 },
                 timeout=_REQUEST_TIMEOUT,
             ) as response:
+                if response.status >= 500:
+                    raise PolEnergiaConnectionError(
+                        _http_error_message(_AUTH_HOST, response.status, response.reason)
+                    )
                 if response.status != 200:
                     response_text = await response.text()
                     _LOGGER.error("Token exchange failed: %s - %s", response.status, response_text[:200])
@@ -248,11 +284,21 @@ class PolEnergiaConnector:
             ) as response:
                 if response.status == 401:
                     raise PolEnergiaAuthorizationError("Access token rejected (401)")
-                response.raise_for_status()
+                if response.status >= 500 or response.status == 429:
+                    raise PolEnergiaConnectionError(
+                        _http_error_message(_API_HOST, response.status, response.reason)
+                    )
+                if response.status >= 400:
+                    raise PolEnergiaAPIError(
+                        f"{endpoint}: "
+                        + _http_error_message(_API_HOST, response.status, response.reason)
+                    )
                 return await response.json()
 
+        except TimeoutError as err:
+            raise PolEnergiaConnectionError(_timeout_message(_API_HOST)) from err
         except aiohttp.ClientError as err:
-            raise PolEnergiaConnectionError(f"API request failed: {err}") from err
+            raise PolEnergiaConnectionError(f"Cannot reach {_API_HOST}: {err}") from err
 
     @property
     def access_token(self) -> str | None:

@@ -23,6 +23,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     CONF_IMPORT_PRICE,
+    CONNECTION_RETRY_INTERVAL,
     CURRENCY_PLN,
     DEFAULT_IMPORT_PRICE,
     DOMAIN,
@@ -120,11 +121,34 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             ) from err
         except PolEnergiaConnectionError as err:
+            raise self._connection_failed(err) from err
+        except PolEnergiaAPIError as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
-                translation_key="cannot_connect",
+                translation_key="api_error",
                 translation_placeholders={"error": str(err)},
             ) from err
+
+    def _connection_failed(self, err: Exception) -> UpdateFailed:
+        """An ``UpdateFailed`` for an unreachable Polenergia, retried early.
+
+        ``retry_after`` only applies to scheduled refreshes; during setup HA's own
+        ``ConfigEntryNotReady`` back-off (5 s doubling, capped at 10 min) is used.
+        """
+        retry = CONNECTION_RETRY_INTERVAL
+        if self.update_interval is not None:
+            retry = min(retry, self.update_interval)
+        _LOGGER.info(
+            "Polenergia unreachable (%s); retrying in %d min",
+            err,
+            retry.total_seconds() // 60,
+        )
+        return UpdateFailed(
+            translation_domain=DOMAIN,
+            translation_key="cannot_connect",
+            translation_placeholders={"error": str(err)},
+            retry_after=retry.total_seconds(),
+        )
 
     async def _async_update_data(self) -> dict[str, PolEnergiaData]:
         """Fetch data from API endpoint and refresh recorder statistics."""
@@ -133,11 +157,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         except PolEnergiaAuthorizationError as err:
             data = await self._refetch_after_reauth(err)
         except PolEnergiaConnectionError as err:
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                translation_placeholders={"error": str(err)},
-            ) from err
+            raise self._connection_failed(err) from err
         except PolEnergiaAPIError as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -256,11 +276,13 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
                 translation_domain=DOMAIN, translation_key="reauth_failed"
             ) from reauth_err
         except PolEnergiaConnectionError as conn_err:
+            raise self._connection_failed(conn_err) from conn_err
+        except PolEnergiaAPIError as api_err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                translation_placeholders={"error": str(conn_err)},
-            ) from conn_err
+                translation_key="api_error",
+                translation_placeholders={"error": str(api_err)},
+            ) from api_err
 
         if not authenticated:
             _LOGGER.warning("Re-authentication failed for %s", username)
@@ -273,11 +295,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         try:
             return await self.client.get_all_data(customer_number=self.customer_number)
         except PolEnergiaConnectionError as conn_err:
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                translation_placeholders={"error": str(conn_err)},
-            ) from conn_err
+            raise self._connection_failed(conn_err) from conn_err
         except PolEnergiaAPIError as api_err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
