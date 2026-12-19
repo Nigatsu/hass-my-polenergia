@@ -5,7 +5,10 @@ through a stand-in that records what was sent and replays canned responses —
 no HTTP, and no Home Assistant, involved.
 """
 
+import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
+import hashlib
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -13,6 +16,7 @@ import pytest
 
 from custom_components.my_polenergia.polenergia.connector import PolEnergiaConnector
 from custom_components.my_polenergia.polenergia.errors import (
+    PolEnergiaAPIError,
     PolEnergiaAuthorizationError,
     PolEnergiaConnectionError,
 )
@@ -29,6 +33,8 @@ class FakeResponse:
     def __init__(self, *, status=200, text="", json=None, url="https://example.invalid/"):
         """Store the canned payload this response will serve."""
         self.status = status
+        self.reason = {200: "OK", 404: "Not Found", 500: "Internal Server Error",
+                       503: "Service Unavailable"}.get(status)
         self._text = text
         self._json = json
         self.url = url
@@ -48,16 +54,6 @@ class FakeResponse:
     async def json(self):
         """Body parsed as JSON."""
         return self._json
-
-    def raise_for_status(self):
-        """Raise for a 4xx/5xx status, like aiohttp does.
-
-        ClientResponseError needs a real RequestInfo to format itself, so the
-        stub raises its base class — the connector only distinguishes
-        ClientError from everything else.
-        """
-        if self.status >= 400:
-            raise aiohttp.ClientError(f"HTTP {self.status}")
 
 
 class FakeSession:
@@ -168,12 +164,35 @@ async def test_csrf_token_reversed_attribute_order() -> None:
     assert session.post_data("Account/Login")["__RequestVerificationToken"] == "csrf-xyz"
 
 
-async def test_login_page_error_raises(session: FakeSession) -> None:
-    """A non-200 login page is an authorization failure."""
+async def test_login_page_error_is_a_connection_error(session: FakeSession) -> None:
+    """A non-200 login page is the server's fault — never a credentials problem."""
     session.login_status = 503
     connector = PolEnergiaConnector(session=session)
 
-    with pytest.raises(PolEnergiaAuthorizationError, match="503"):
+    with pytest.raises(
+        PolEnergiaConnectionError,
+        match="logowanie.polenergia.pl returned HTTP 503 Service Unavailable",
+    ):
+        await connector.authenticate("user@example.com", "pw")
+
+
+async def test_login_timeout_is_a_connection_error(session: FakeSession) -> None:
+    """An unresponsive login server must not look like a wrong password.
+
+    aiohttp raises a bare, message-less TimeoutError for its total timeout; this
+    used to fall into the catch-all and start HA's reauth flow during an outage.
+    """
+
+    def _hang(*args, **kwargs):
+        raise TimeoutError
+
+    session.get = _hang
+    connector = PolEnergiaConnector(session=session)
+
+    with pytest.raises(
+        PolEnergiaConnectionError,
+        match=r"logowanie.polenergia.pl did not respond within 30 s",
+    ):
         await connector.authenticate("user@example.com", "pw")
 
 
@@ -218,6 +237,14 @@ async def test_token_exchange_rejected() -> None:
         await connector.authenticate("user@example.com", "pw")
 
 
+async def test_token_endpoint_server_error_is_a_connection_error() -> None:
+    """A 5xx from the token endpoint is an outage, not a rejected login."""
+    connector = PolEnergiaConnector(session=FakeSession(token_status=500))
+
+    with pytest.raises(PolEnergiaConnectionError, match="HTTP 500"):
+        await connector.authenticate("user@example.com", "pw")
+
+
 async def test_token_response_without_access_token() -> None:
     """A 200 with no token is still a failure, not a silent success."""
     connector = PolEnergiaConnector(session=FakeSession(token={"expires_in": 60}))
@@ -239,8 +266,8 @@ async def test_connection_error_is_wrapped(session: FakeSession) -> None:
         await connector.authenticate("user@example.com", "pw")
 
 
-async def test_unexpected_error_becomes_auth_error(session: FakeSession) -> None:
-    """Any other failure is reported as an authentication problem."""
+async def test_unexpected_error_is_not_an_auth_error(session: FakeSession) -> None:
+    """Any other failure is an API error, so it is retried rather than reauthed."""
 
     def _boom(*args, **kwargs):
         raise ValueError("weird")
@@ -248,7 +275,7 @@ async def test_unexpected_error_becomes_auth_error(session: FakeSession) -> None
     session.get = _boom
     connector = PolEnergiaConnector(session=session)
 
-    with pytest.raises(PolEnergiaAuthorizationError, match="weird"):
+    with pytest.raises(PolEnergiaAPIError, match="ValueError: weird"):
         await connector.authenticate("user@example.com", "pw")
 
 
@@ -311,7 +338,33 @@ async def test_get_server_error_raises_connection_error(session: FakeSession) ->
     await connector.authenticate("user@example.com", "pw")
     session.api_status = 500
 
-    with pytest.raises(PolEnergiaConnectionError):
+    with pytest.raises(
+        PolEnergiaConnectionError, match="api.polenergia.pl returned HTTP 500"
+    ):
+        await connector.get("accounts")
+
+
+async def test_get_client_error_status_raises_api_error(session: FakeSession) -> None:
+    """A non-401 4xx is an API error naming the endpoint, without the full URL."""
+    connector = PolEnergiaConnector(session=session)
+    await connector.authenticate("user@example.com", "pw")
+    session.api_status = 404
+
+    with pytest.raises(PolEnergiaAPIError, match="accounts: .*HTTP 404 Not Found"):
+        await connector.get("accounts")
+
+
+async def test_get_timeout_raises_connection_error(session: FakeSession) -> None:
+    """An unresponsive API host is reported by name."""
+    connector = PolEnergiaConnector(session=session)
+    await connector.authenticate("user@example.com", "pw")
+
+    def _hang(*args, **kwargs):
+        raise TimeoutError
+
+    session.get = _hang
+
+    with pytest.raises(PolEnergiaConnectionError, match="api.polenergia.pl did not respond"):
         await connector.get("accounts")
 
 
@@ -365,3 +418,53 @@ async def test_expired_token_is_not_refreshed_in_place(session: FakeSession) -> 
         await connector.get("accounts")
 
     assert session.grants() == ["authorization_code"]
+
+
+async def test_concurrent_logins_are_serialised(session: FakeSession) -> None:
+    """Overlapping logins run one after another, each with its own PKCE pair.
+
+    A "Check now" press during a scheduled poll used to interleave two logins on
+    one connector. The second overwrote the shared code verifier, the first
+    token exchange then failed, and HA opened a false reauth flow.
+    """
+    original_get = session.get
+
+    class _SlowResponse:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def __aenter__(self):
+            await asyncio.sleep(0)  # yield so the other login can try to run
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, *exc):
+            return await self._inner.__aexit__(*exc)
+
+    session.get = lambda *a, **kw: _SlowResponse(original_get(*a, **kw))
+    connector = PolEnergiaConnector(session=session)
+
+    results = await asyncio.gather(
+        connector.authenticate("user@example.com", "pw"),
+        connector.authenticate("user@example.com", "pw"),
+    )
+
+    assert results == [True, True]
+    kinds = [
+        "token" if "connect/token" in url else method for method, url, _ in session.calls
+    ]
+    assert kinds == ["GET", "POST", "token", "GET", "POST", "token"]
+
+    # Each token exchange carries the verifier matching its own login's challenge.
+    challenges = [
+        parse_qs(urlparse(kw["params"]["ReturnUrl"]).query)["code_challenge"][0]
+        for method, url, kw in session.calls
+        if method == "GET"
+    ]
+    verifiers = [
+        kw["data"]["code_verifier"]
+        for method, url, kw in session.calls
+        if "connect/token" in url
+    ]
+    for challenge, verifier in zip(challenges, verifiers, strict=True):
+        digest = hashlib.sha256(verifier.encode()).digest()
+        assert base64.urlsafe_b64encode(digest).decode().rstrip("=") == challenge

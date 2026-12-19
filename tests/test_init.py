@@ -26,6 +26,7 @@ from custom_components.my_polenergia.polenergia.errors import (
     PolEnergiaAPIError,
     PolEnergiaAuthorizationError,
     PolEnergiaConnectionError,
+    PolEnergiaNoDataError,
 )
 
 from .conftest import ACCOUNT_NAME, CUSTOMER_NUMBER, PASSWORD, USERNAME, make_data
@@ -74,17 +75,16 @@ async def test_setup_auth_failure_starts_reauth(
 async def test_setup_connection_failure_not_loaded(
     hass: HomeAssistant, mock_client, mock_config_entry
 ) -> None:
-    """A connection error at setup leaves the entry not loaded (retry)."""
+    """A connection error at setup is SETUP_RETRY, never a reauth flow."""
     mock_client.authenticate.side_effect = PolEnergiaConnectionError("down")
     mock_config_entry.add_to_hass(hass)
 
     assert not await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await hass.async_block_till_done()
 
-    assert mock_config_entry.state in (
-        ConfigEntryState.SETUP_RETRY,
-        ConfigEntryState.SETUP_ERROR,
-    )
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    flows = hass.config_entries.flow.async_progress()
+    assert not any(flow["context"]["source"] == "reauth" for flow in flows)
 
 
 def _make_coordinator(hass, client, entry) -> PolEnergiaDataUpdateCoordinator:
@@ -203,7 +203,13 @@ async def test_clear_statistics_includes_legacy_entities(
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
 
-    with patch("custom_components.my_polenergia.get_instance") as get_instance:
+    with (
+        patch("custom_components.my_polenergia.get_instance") as get_instance,
+        patch(
+            "custom_components.my_polenergia.async_list_statistic_ids",
+            AsyncMock(return_value=[]),
+        ),
+    ):
         await hass.services.async_call(DOMAIN, "clear_statistics", {}, blocking=True)
 
     cleared = get_instance.return_value.async_clear_statistics.call_args.args[0]
@@ -283,8 +289,117 @@ async def test_connection_error_during_fetch_fails_update(
     mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
 
     coord = _make_coordinator(hass, mock_client, mock_config_entry)
-    with pytest.raises(UpdateFailed):
+    with pytest.raises(UpdateFailed) as exc_info:
         await coord._async_update_data()
+
+    # Retried after 1 h, not after the full 24 h scan interval.
+    assert exc_info.value.retry_after == 60 * 60
+    assert exc_info.value.translation_key == "cannot_connect"
+    assert exc_info.value.translation_placeholders == {"error": "down"}
+
+
+async def test_connection_retry_backs_off_and_resets(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """Consecutive outages wait 1, 2, 4, 8, 16 h, then the 24 h scan interval."""
+    mock_config_entry.add_to_hass(hass)
+    good = mock_client.get_all_data.return_value
+    mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    waits = []
+    for _ in range(7):
+        with pytest.raises(UpdateFailed) as exc_info:
+            await coord._async_update_data()
+        waits.append(exc_info.value.retry_after / 3600)
+    assert waits == [1, 2, 4, 8, 16, 24, 24]
+
+    mock_client.get_all_data.side_effect = None
+    mock_client.get_all_data.return_value = good
+    await coord._async_update_data()
+    assert coord.connection_failures == 0
+
+    mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+    assert exc_info.value.retry_after == 60 * 60
+
+
+async def test_connection_retry_never_exceeds_scan_interval(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """A scan interval shorter than the retry interval wins."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = PolEnergiaConnectionError("down")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord.update_interval = timedelta(minutes=15)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.retry_after == 15 * 60
+
+
+async def test_setup_api_error_is_retried_not_reauthed(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """An unexpected login response at setup is SETUP_RETRY, not a reauth flow."""
+    mock_client.authenticate.side_effect = PolEnergiaAPIError("odd")
+    mock_config_entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    flows = hass.config_entries.flow.async_progress()
+    assert not any(flow["context"]["source"] == "reauth" for flow in flows)
+
+
+async def test_reauth_api_error_during_fetch(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """An unexpected login response while re-logging in fails the update only."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = PolEnergiaAuthorizationError("expired")
+    mock_client.authenticate.side_effect = PolEnergiaAPIError("odd")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.translation_key == "api_error"
+
+
+async def test_no_measurement_points_is_a_plain_update_failure(
+    hass: HomeAssistant, mock_client, mock_config_entry, caplog
+) -> None:
+    """An account with no active meter fails the update with its own message, no traceback."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = PolEnergiaNoDataError("none")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.translation_key == "no_measurement_points"
+    assert "Traceback" not in caplog.text
+
+
+async def test_no_measurement_points_after_reauth(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """The same applies when the refetch after a re-login finds no meter."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = [
+        PolEnergiaAuthorizationError("expired"),
+        PolEnergiaNoDataError("none"),
+    ]
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.translation_key == "no_measurement_points"
 
 
 async def test_unexpected_error_during_fetch_fails_update(

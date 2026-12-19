@@ -10,7 +10,7 @@ from .polenergia.data import EnergyReading
 from .polenergia.tariffs import zone_count
 
 # PII that lands in files users attach to public GitHub issues.
-TO_REDACT = {"address", "ppe"}
+TO_REDACT = {"address", "ppe", "customer_number"}
 
 # Reading-row keys whose string values are safe to show verbatim in a sample.
 # Everything else that is a string gets redacted, so a user can hand over the

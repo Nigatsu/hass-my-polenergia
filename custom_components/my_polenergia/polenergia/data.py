@@ -428,6 +428,11 @@ class PolEnergiaData:
     last_update: datetime | None = None
     # Tariff code per agreement id, as returned by the Agreements endpoint.
     tariffs: dict[str, str] = field(default_factory=dict)
+    # Every reading the refresh downloaded (all meters, aggregated) and the lower
+    # bound it was fetched from. The statistics import reuses them when its window
+    # starts at or after ``fetched_from`` instead of calling the API again.
+    fetched_readings: list[EnergyReading] = field(default_factory=list)
+    fetched_from: datetime | None = None
 
     def get_latest_reading(self, measurement_point_id: str) -> EnergyReading | None:
         """Get the latest import reading for a measurement point."""

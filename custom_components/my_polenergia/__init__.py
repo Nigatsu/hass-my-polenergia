@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 
 from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.statistics import async_list_statistic_ids
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_SCAN_INTERVAL, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -27,7 +28,7 @@ from .polenergia.client import PolEnergiaClient
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.BUTTON, Platform.SENSOR]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -127,12 +128,24 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_clear_statistics(call: ServiceCall) -> None:
         """Remove every statistics stream this integration has written."""
         statistic_ids: list[str] = []
+        prefixes: list[str] = []
         for entry in _loaded_entries(hass):
             coord = entry.runtime_data
             if coord.data and coord.data.get("data"):
                 for mp in coord.data["data"].measurement_points:
                     statistic_ids.append(f"{DOMAIN}:{mp.id}_energy")
                     statistic_ids.append(f"{DOMAIN}:{mp.id}_cost")
+                    prefixes.append(f"{DOMAIN}:{mp.id}_")
+
+        # Per-zone (_energy_z1, _cost_z1) and return (_return, _return_z1) streams
+        # exist only for some accounts. Find them in the recorder, not by guessing.
+        if prefixes:
+            stored = await async_list_statistic_ids(hass, statistic_type="sum")
+            statistic_ids.extend(
+                meta["statistic_id"]
+                for meta in stored
+                if meta["statistic_id"].startswith(tuple(prefixes))
+            )
 
         # Also wipe legacy entity_id-keyed stats from much older versions.
         registry = er.async_get(hass)
@@ -147,6 +160,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 translation_domain=DOMAIN, translation_key="no_statistics_to_clear"
             )
 
+        statistic_ids = list(dict.fromkeys(statistic_ids))  # dedupe, keep order
         get_instance(hass).async_clear_statistics(statistic_ids)
         _LOGGER.info(
             "Cleared %d statistic streams — call reload_statistics to re-import",

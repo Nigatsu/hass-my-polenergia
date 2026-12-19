@@ -33,7 +33,7 @@
     },
     "error": {
       "invalid_auth": "Nieprawidłowe dane logowania",
-      "cannot_connect": "Nie można połączyć się z API Polenergia",
+      "cannot_connect": "Brak połączenia z serwerami Polenergii. Usługa może być niedostępna; spróbuj ponownie później.",
       "no_customer_numbers": "Nie znaleziono numerów klientów dla tego konta",
       "no_access_token": "Logowanie udane, ale nie otrzymano tokenu dostępu",
       "unknown": "Wystąpił nieoczekiwany błąd"
@@ -94,6 +94,11 @@
     }
   },
   "entity": {
+    "button": {
+      "refresh": {
+        "name": "Sprawdź teraz"
+      }
+    },
     "sensor": {
       "last_month_consumption": {
         "name": "Zużycie za ostatni miesiąc"
@@ -130,7 +135,7 @@
       "message": "Nie udało się ponownie zalogować do Polenergii. Sprawdź dane logowania."
     },
     "cannot_connect": {
-      "message": "Nie można połączyć się z API Polenergii: {error}"
+      "message": "Polenergia jest niedostępna: {error}. To problem po stronie Polenergii, a nie z danymi logowania; Home Assistant ponowi próbę automatycznie (po 1 h, potem rzadziej) lub naciśnij „Sprawdź teraz” na liczniku."
     },
     "api_error": {
       "message": "API Polenergii zwróciło błąd: {error}"
@@ -146,6 +151,12 @@
     },
     "no_statistics_to_clear": {
       "message": "Nie znaleziono żadnych statystyk Polenergii do usunięcia."
+    },
+    "manual_refresh_failed": {
+      "message": "Sprawdzenie Polenergii nie powiodło się: {error}"
+    },
+    "no_measurement_points": {
+      "message": "Konto Polenergii nie zawiera żadnego aktywnego punktu poboru. Sprawdź w portalu Polenergii, czy umowa jest aktywna."
     }
   },
   "issues": {

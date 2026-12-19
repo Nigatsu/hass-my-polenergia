@@ -83,14 +83,37 @@ async def test_clear_statistics_without_streams_raises(
 async def test_clear_statistics_clears_both_streams(
     hass: HomeAssistant, mock_client, mock_config_entry
 ) -> None:
-    """Every measurement point's energy and cost streams are cleared."""
+    """Every stream of every meter is cleared: total, per-zone and return.
+
+    Streams of other meters and other integrations are left alone, even when
+    one meter id is a prefix of another (mp1 vs mp10).
+    """
     mock_client.get_all_data.return_value = make_data([make_measurement_point("mp1")])
     await _setup(hass, mock_config_entry)
+    stored = [
+        {"statistic_id": f"{DOMAIN}:mp1_energy"},
+        {"statistic_id": f"{DOMAIN}:mp1_energy_z1"},
+        {"statistic_id": f"{DOMAIN}:mp1_cost_z1"},
+        {"statistic_id": f"{DOMAIN}:mp1_return"},
+        {"statistic_id": f"{DOMAIN}:mp10_energy"},
+        {"statistic_id": "sensor.grid_import"},
+    ]
 
-    with patch(
-        "custom_components.my_polenergia.get_instance"
-    ) as get_instance:
+    with (
+        patch("custom_components.my_polenergia.get_instance") as get_instance,
+        patch(
+            "custom_components.my_polenergia.async_list_statistic_ids",
+            AsyncMock(return_value=stored),
+        ),
+    ):
         await hass.services.async_call(DOMAIN, "clear_statistics", {}, blocking=True)
 
     cleared = get_instance.return_value.async_clear_statistics.call_args.args[0]
-    assert set(cleared) == {f"{DOMAIN}:mp1_energy", f"{DOMAIN}:mp1_cost"}
+    assert len(cleared) == len(set(cleared))
+    assert set(cleared) == {
+        f"{DOMAIN}:mp1_energy",
+        f"{DOMAIN}:mp1_cost",
+        f"{DOMAIN}:mp1_energy_z1",
+        f"{DOMAIN}:mp1_cost_z1",
+        f"{DOMAIN}:mp1_return",
+    }
