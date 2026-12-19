@@ -268,6 +268,8 @@ class PolEnergiaClient:
             account_name=account_name,
             last_update=datetime.now(tz=UTC),
             tariffs=tariffs,
+            fetched_readings=readings_list,
+            fetched_from=from_date,
         )
 
     @property

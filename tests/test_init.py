@@ -26,6 +26,7 @@ from custom_components.my_polenergia.polenergia.errors import (
     PolEnergiaAPIError,
     PolEnergiaAuthorizationError,
     PolEnergiaConnectionError,
+    PolEnergiaNoDataError,
 )
 
 from .conftest import ACCOUNT_NAME, CUSTOMER_NUMBER, PASSWORD, USERNAME, make_data
@@ -202,7 +203,13 @@ async def test_clear_statistics_includes_legacy_entities(
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
 
-    with patch("custom_components.my_polenergia.get_instance") as get_instance:
+    with (
+        patch("custom_components.my_polenergia.get_instance") as get_instance,
+        patch(
+            "custom_components.my_polenergia.async_list_statistic_ids",
+            AsyncMock(return_value=[]),
+        ),
+    ):
         await hass.services.async_call(DOMAIN, "clear_statistics", {}, blocking=True)
 
     cleared = get_instance.return_value.async_clear_statistics.call_args.args[0]
@@ -361,6 +368,38 @@ async def test_reauth_api_error_during_fetch(
         await coord._async_update_data()
 
     assert exc_info.value.translation_key == "api_error"
+
+
+async def test_no_measurement_points_is_a_plain_update_failure(
+    hass: HomeAssistant, mock_client, mock_config_entry, caplog
+) -> None:
+    """An account with no active meter fails the update with its own message, no traceback."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = PolEnergiaNoDataError("none")
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.translation_key == "no_measurement_points"
+    assert "Traceback" not in caplog.text
+
+
+async def test_no_measurement_points_after_reauth(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """The same applies when the refetch after a re-login finds no meter."""
+    mock_config_entry.add_to_hass(hass)
+    mock_client.get_all_data.side_effect = [
+        PolEnergiaAuthorizationError("expired"),
+        PolEnergiaNoDataError("none"),
+    ]
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    with pytest.raises(UpdateFailed) as exc_info:
+        await coord._async_update_data()
+
+    assert exc_info.value.translation_key == "no_measurement_points"
 
 
 async def test_unexpected_error_during_fetch_fails_update(

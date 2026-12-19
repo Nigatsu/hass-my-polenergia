@@ -14,6 +14,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfEnergy
@@ -41,6 +42,7 @@ from .polenergia.errors import (
     PolEnergiaAPIError,
     PolEnergiaAuthorizationError,
     PolEnergiaConnectionError,
+    PolEnergiaNoDataError,
 )
 from .polenergia.tariffs import (
     DIRECTION_EXPORT,
@@ -67,6 +69,11 @@ def _is_month_marker(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _no_measurement_points() -> UpdateFailed:
+    """The account currently lists no active meter: a state, not a crash."""
+    return UpdateFailed(translation_domain=DOMAIN, translation_key="no_measurement_points")
+
+
 def _month_starts(after: datetime, until: datetime) -> list[datetime]:
     """UTC month starts in ``(after, until]``."""
     starts: list[datetime] = []
@@ -87,6 +94,8 @@ type PolEnergiaConfigEntry = ConfigEntry[PolEnergiaDataUpdateCoordinator]
 _RESUME_LOOKBACK = timedelta(days=95)
 # Fallback history window when the account has no agreement start date.
 _FALLBACK_HISTORY = timedelta(days=730)
+# Lower bound for "every stored point before X" queries; predates any Polenergia data.
+_STATISTICS_EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
 class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergiaData]]):
@@ -197,6 +206,8 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
             data = await self._refetch_after_reauth(err)
         except PolEnergiaConnectionError as err:
             raise self._connection_failed(err) from err
+        except PolEnergiaNoDataError as err:
+            raise _no_measurement_points() from err
         except PolEnergiaAPIError as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -336,6 +347,8 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
             return await self.client.get_all_data(customer_number=self.customer_number)
         except PolEnergiaConnectionError as conn_err:
             raise self._connection_failed(conn_err) from conn_err
+        except PolEnergiaNoDataError as no_data_err:
+            raise _no_measurement_points() from no_data_err
         except PolEnergiaAPIError as api_err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -388,6 +401,33 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
             row = stream[1]
         return float(row["sum"] or 0.0), float(row["start"])
 
+    async def _resume(
+        self, statistic_id: str, full_rebuild: bool, rebuild_from: datetime | None
+    ) -> tuple[float, float | None]:
+        """Starting (sum, last_ts) for one stream; points at or before last_ts are kept."""
+        if not full_rebuild:
+            last = await self._last_stat_sum(statistic_id)
+            return last if last is not None else (0.0, None)
+        if rebuild_from is None:
+            return 0.0, None
+        # Keep everything before rebuild_from and continue its sum; rewrite the rest.
+        return await self._sum_before(statistic_id, rebuild_from), rebuild_from.timestamp() - 1
+
+    async def _sum_before(self, statistic_id: str, before: datetime) -> float:
+        """Cumulative sum of the last stored point that starts before ``before``."""
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            _STATISTICS_EPOCH,
+            before,
+            {statistic_id},
+            "hour",
+            None,
+            {"sum"},
+        )
+        stream = (rows or {}).get(statistic_id) or []
+        return float(stream[-1]["sum"] or 0.0) if stream else 0.0
+
     async def _async_ensure_logged_in(self) -> None:
         """Log in again if the in-memory access token has expired.
 
@@ -417,8 +457,9 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         freshly published month reaches the Energy Dashboard without any service call.
 
         ``full_rebuild`` (used by the reload service) ignores stored statistics and
-        recomputes cumulative sums from zero starting at ``from_date`` (or the
-        earliest agreement date).
+        recomputes them from the earliest agreement date, starting from zero. With
+        a ``from_date`` it recomputes only from that date: sums continue from the
+        last stored point before it, so the series has no negative step there.
         """
         measurement_points = data.measurement_points
         if not measurement_points:
@@ -445,15 +486,25 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         # otherwise fetch full history so a first-run meter is backfilled.
         resume_from = None if any_missing else earliest_seen
         fetch_from = await self._resolve_fetch_from(from_date, resume_from)
-        await self._async_ensure_logged_in()
-        readings = await self.client.get_readings(from_date=fetch_from, to_date=None)
+        if data.fetched_from is not None and fetch_from >= data.fetched_from:
+            # The refresh that produced ``data`` already downloaded this window.
+            # Usual for a resume: no second readings call per poll.
+            readings = [r for r in data.fetched_readings if r.period_anchor >= fetch_from]
+        else:
+            await self._async_ensure_logged_in()
+            readings = await self.client.get_readings(from_date=fetch_from, to_date=None)
         if not readings:
             _LOGGER.debug("No readings returned from %s — nothing to import", fetch_from)
             return
 
+        rebuild_from = from_date if full_rebuild else None
         for mp in measurement_points:
             await self._import_measurement_point(
-                mp, readings, single_meter, full_rebuild=full_rebuild
+                mp,
+                readings,
+                single_meter,
+                full_rebuild=full_rebuild,
+                rebuild_from=rebuild_from,
             )
 
     async def _resolve_fetch_from(
@@ -481,6 +532,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         single_meter: bool,
         *,
         full_rebuild: bool,
+        rebuild_from: datetime | None = None,
     ) -> None:
         """Build and write every statistics stream for one measurement point.
 
@@ -506,18 +558,29 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
 
         # Total import: sum the zones of each period back together.
         totals = self._sum_by_period(imports)
-        await self._write_energy_and_cost(mp, None, totals, full_rebuild=full_rebuild)
+        await self._write_energy_and_cost(
+            mp, None, totals, full_rebuild=full_rebuild, rebuild_from=rebuild_from
+        )
 
         for zone in zones:
             per_zone = self._sum_by_period([r for r in imports if r.zone == zone])
-            await self._write_energy_and_cost(mp, zone, per_zone, full_rebuild=full_rebuild)
+            await self._write_energy_and_cost(
+                mp, zone, per_zone, full_rebuild=full_rebuild, rebuild_from=rebuild_from
+            )
 
         if exports:
-            await self._write_return(mp, None, self._sum_by_period(exports),
-                                     full_rebuild=full_rebuild)
+            await self._write_return(
+                mp,
+                None,
+                self._sum_by_period(exports),
+                full_rebuild=full_rebuild,
+                rebuild_from=rebuild_from,
+            )
             for zone in sorted({r.zone for r in exports if r.zone is not None}):
                 per_zone = self._sum_by_period([r for r in exports if r.zone == zone])
-                await self._write_return(mp, zone, per_zone, full_rebuild=full_rebuild)
+                await self._write_return(
+                    mp, zone, per_zone, full_rebuild=full_rebuild, rebuild_from=rebuild_from
+                )
 
     @staticmethod
     def _sum_by_period(readings: list[EnergyReading]) -> list[tuple[datetime, float]]:
@@ -535,6 +598,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         periods: list[tuple[datetime, float]],
         *,
         full_rebuild: bool,
+        rebuild_from: datetime | None = None,
     ) -> None:
         """Write the energy + cost pair for one zone (or the account total)."""
         if not periods:
@@ -545,17 +609,17 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         cost_id = f"{DOMAIN}:{mp.id}_cost{suffix}"
         price = self._price(zone)
 
-        energy_sum, cost_sum, last_ts = 0.0, 0.0, None
-        if not full_rebuild:
-            if (energy_last := await self._last_stat_sum(energy_id)) is not None:
-                energy_sum, last_ts = energy_last
-            if (cost_last := await self._last_stat_sum(cost_id)) is not None:
-                cost_sum = cost_last[0]
+        energy_sum, last_ts = await self._resume(energy_id, full_rebuild, rebuild_from)
+        cost_sum, _ = await self._resume(cost_id, full_rebuild, rebuild_from)
 
-        energy_stats = self._cumulative(periods, energy_sum, last_ts)
+        energy_stats = self._cumulative(
+            periods, energy_sum, last_ts, rewrite_markers=full_rebuild
+        )
         if not energy_stats:
             return  # nothing new for this stream
-        cost_stats = self._cumulative(periods, cost_sum, last_ts, factor=price)
+        cost_stats = self._cumulative(
+            periods, cost_sum, last_ts, factor=price, rewrite_markers=full_rebuild
+        )
         energy_sum = energy_stats[-1]["sum"] or 0.0
         cost_sum = cost_stats[-1]["sum"] or 0.0
 
@@ -583,6 +647,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         periods: list[tuple[datetime, float]],
         *,
         full_rebuild: bool,
+        rebuild_from: datetime | None = None,
     ) -> None:
         """Write the energy-returned-to-grid stream for a prosumer meter."""
         if not periods:
@@ -591,11 +656,8 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         suffix = f"_{zone}" if zone else ""
         return_id = f"{DOMAIN}:{mp.id}_return{suffix}"
 
-        return_sum, last_ts = 0.0, None
-        if not full_rebuild and (last := await self._last_stat_sum(return_id)) is not None:
-            return_sum, last_ts = last
-
-        stats = self._cumulative(periods, return_sum, last_ts)
+        return_sum, last_ts = await self._resume(return_id, full_rebuild, rebuild_from)
+        stats = self._cumulative(periods, return_sum, last_ts, rewrite_markers=full_rebuild)
         if not stats:
             return
 
@@ -610,6 +672,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         last_ts: float | None,
         *,
         factor: float = 1.0,
+        rewrite_markers: bool = False,
     ) -> list[StatisticData]:
         """Build the points newer than ``last_ts``, with zero-delta month markers.
 
@@ -620,7 +683,9 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         first new reading, up to now. An earlier import may have stored a marker
         there, and a late month inserted before it would otherwise leave the
         marker's stale, lower sum behind it: a negative step on the dashboard.
-        In the usual monthly flow that is just the current month's marker.
+        In the usual monthly flow that is just the current month's marker. A full
+        rebuild (``rewrite_markers``) does the same from its first reading, so no
+        marker computed with an old price or an old baseline survives it.
         """
         new = [
             (anchor, max(0.0, value) * factor)
@@ -632,9 +697,9 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
 
         now = datetime.now(tz=UTC)
         current_month_start = datetime(now.year, now.month, 1, tzinfo=UTC)
-        if last_ts is None:
-            # First run / full rebuild: only the current month needs a marker,
-            # and only if it falls after the last real point.
+        if last_ts is None and not rewrite_markers:
+            # First run: only the current month needs a marker, and only if it
+            # falls after the last real point.
             last_new = max(anchor for anchor, _ in new)
             markers = [current_month_start] if last_new < current_month_start else []
         else:

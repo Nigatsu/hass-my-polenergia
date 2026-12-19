@@ -154,6 +154,9 @@
     },
     "manual_refresh_failed": {
       "message": "Checking Polenergia failed: {error}"
+    },
+    "no_measurement_points": {
+      "message": "The Polenergia account lists no active measurement point. Check that your contract is active in the Polenergia portal."
     }
   },
   "issues": {

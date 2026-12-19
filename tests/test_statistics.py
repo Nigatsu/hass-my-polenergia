@@ -179,9 +179,13 @@ async def test_zoned_readings_write_total_and_per_zone(
     assert f"{DOMAIN}:mp1_energy_z2" in streams
 
     # The total is the zones summed back together: 100 then 150 -> sums 100, 250.
-    assert [s["sum"] for s in streams[f"{DOMAIN}:mp1_energy"]][:2] == [100.0, 250.0]
-    assert [s["sum"] for s in streams[f"{DOMAIN}:mp1_energy_z1"]][:2] == [60.0, 150.0]
-    assert [s["sum"] for s in streams[f"{DOMAIN}:mp1_energy_z2"]][:2] == [40.0, 100.0]
+    # (Month-start markers between the readings are skipped here.)
+    def real(sid):
+        return [s["sum"] for s in streams[sid] if s["start"].day == 28]
+
+    assert real(f"{DOMAIN}:mp1_energy") == [100.0, 250.0]
+    assert real(f"{DOMAIN}:mp1_energy_z1") == [60.0, 150.0]
+    assert real(f"{DOMAIN}:mp1_energy_z2") == [40.0, 100.0]
 
     # Zone sums reconcile with the total for every period.
     z1 = streams[f"{DOMAIN}:mp1_energy_z1"]
@@ -603,3 +607,41 @@ async def test_statistics_fetch_rejected_login_raises(
     with pytest.raises(PolEnergiaAuthorizationError):
         await coord.import_statistics(make_data([make_measurement_point("mp1")]))
     mock_client.get_readings.assert_not_awaited()
+
+
+async def test_resume_reuses_readings_from_the_refresh(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """A resume inside the window the refresh fetched makes no second API call."""
+    reading = make_reading(2024, 3, 120.0)
+    data = make_data([make_measurement_point("mp1")])
+    data.fetched_readings = [make_reading(2023, 1, 10.0), reading]
+    data.fetched_from = datetime(2023, 1, 1, tzinfo=UTC)
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord._last_stat_sum = AsyncMock(
+        return_value=(250.0, datetime(2024, 2, 28, tzinfo=UTC).timestamp())
+    )
+
+    with patch(_ADD_STATS) as add_mock:
+        await coord.import_statistics(data)
+
+    mock_client.get_readings.assert_not_awaited()
+    energy, _ = _streams(add_mock)
+    assert energy[f"{DOMAIN}:mp1_energy"][0]["sum"] == 370.0
+
+
+async def test_window_older_than_the_refresh_is_fetched(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """A first run (full history) still asks the API for the older months."""
+    data = make_data([make_measurement_point("mp1")])
+    data.fetched_readings = []
+    data.fetched_from = datetime(2025, 12, 1, tzinfo=UTC)
+    mock_client.get_readings.return_value = [make_reading(2024, 1, 100.0)]
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord._last_stat_sum = AsyncMock(return_value=None)
+
+    with patch(_ADD_STATS):
+        await coord.import_statistics(data)
+
+    mock_client.get_readings.assert_awaited_once()
