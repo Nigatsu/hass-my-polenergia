@@ -1,7 +1,9 @@
 """Data update coordinator for PolEnergia integration."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import logging
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -48,6 +50,35 @@ from .polenergia.tariffs import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_month_marker(row: Mapping[str, Any]) -> bool:
+    """Whether a stored row is a zero-delta current-month marker.
+
+    Markers sit at 00:00 UTC on the 1st. Real readings never do: they are dated
+    at Warsaw midnight, which is 22:00 or 23:00 UTC.
+    """
+    start = datetime.fromtimestamp(float(row["start"]), tz=UTC)
+    return (
+        not row.get("state")
+        and start.day == 1
+        and start.hour == 0
+        and start.minute == 0
+    )
+
+
+def _month_starts(after: datetime, until: datetime) -> list[datetime]:
+    """UTC month starts in ``(after, until]``."""
+    starts: list[datetime] = []
+    year, month = after.year, after.month
+    while True:
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+        start = datetime(year, month, 1, tzinfo=UTC)
+        if start > until:
+            return starts
+        starts.append(start)
 
 type PolEnergiaConfigEntry = ConfigEntry[PolEnergiaDataUpdateCoordinator]
 
@@ -338,14 +369,39 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         return max(counts) if counts else 1
 
     async def _last_stat_sum(self, statistic_id: str) -> tuple[float, float] | None:
-        """Return (last_sum, last_start_timestamp) for a stream, or None if empty."""
+        """Return (sum, start_timestamp) of the last *real* point, or None if empty.
+
+        A trailing zero-delta current-month marker (see
+        ``_append_current_month_anchor``) is skipped. Resuming from the marker
+        would drop any month published after it was written. Example: a reading
+        dated Nov 30 that appears on Dec 5, after a Dec 1 marker was stored, would
+        otherwise be ignored forever.
+        """
         rows = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
+            get_last_statistics, self.hass, 2, statistic_id, True, {"sum", "state"}
         )
-        if rows and rows.get(statistic_id):
-            row = rows[statistic_id][0]
-            return float(row["sum"] or 0.0), float(row["start"])
-        return None
+        stream = (rows or {}).get(statistic_id) or []
+        if not stream:
+            return None
+        row = stream[0]  # newest first
+        if len(stream) > 1 and _is_month_marker(row):
+            row = stream[1]
+        return float(row["sum"] or 0.0), float(row["start"])
+
+    async def _async_ensure_logged_in(self) -> None:
+        """Log in again if the in-memory access token has expired.
+
+        The statistics services and the price-change rebuild call the API outside
+        a coordinator refresh. With a 24 h scan interval, the ~30 min token is
+        almost always gone by then. Polenergia errors propagate to the caller.
+        """
+        if self.client.is_authenticated:
+            return
+        _LOGGER.debug("Access token expired before a statistics fetch; logging in")
+        if not await self.client.authenticate(
+            self.config_entry.data[CONF_USERNAME], self.config_entry.data[CONF_PASSWORD]
+        ):
+            raise PolEnergiaAuthorizationError("Login rejected")
 
     async def import_statistics(
         self,
@@ -389,6 +445,7 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         # otherwise fetch full history so a first-run meter is backfilled.
         resume_from = None if any_missing else earliest_seen
         fetch_from = await self._resolve_fetch_from(from_date, resume_from)
+        await self._async_ensure_logged_in()
         readings = await self.client.get_readings(from_date=fetch_from, to_date=None)
         if not readings:
             _LOGGER.debug("No readings returned from %s — nothing to import", fetch_from)
@@ -495,25 +552,12 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
             if (cost_last := await self._last_stat_sum(cost_id)) is not None:
                 cost_sum = cost_last[0]
 
-        energy_stats: list[StatisticData] = []
-        cost_stats: list[StatisticData] = []
-
-        for anchor, value in periods:
-            if last_ts is not None and anchor.timestamp() <= last_ts:
-                continue  # already imported
-            # A correction row must never drive the cumulative sum backwards.
-            value = max(0.0, value)
-            cost = value * price
-            energy_sum += value
-            cost_sum += cost
-            energy_stats.append(StatisticData(start=anchor, state=value, sum=energy_sum))
-            cost_stats.append(StatisticData(start=anchor, state=cost, sum=cost_sum))
-
+        energy_stats = self._cumulative(periods, energy_sum, last_ts)
         if not energy_stats:
             return  # nothing new for this stream
-
-        self._append_current_month_anchor(energy_stats, energy_sum)
-        self._append_current_month_anchor(cost_stats, cost_sum)
+        cost_stats = self._cumulative(periods, cost_sum, last_ts, factor=price)
+        energy_sum = energy_stats[-1]["sum"] or 0.0
+        cost_sum = cost_stats[-1]["sum"] or 0.0
 
         label = zone_display_name(zone)
         energy_name = f"{mp.display_name} Energy" + (f" ({label})" if label else "")
@@ -551,34 +595,63 @@ class PolEnergiaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, PolEnergia
         if not full_rebuild and (last := await self._last_stat_sum(return_id)) is not None:
             return_sum, last_ts = last
 
-        stats: list[StatisticData] = []
-        for anchor, value in periods:
-            if last_ts is not None and anchor.timestamp() <= last_ts:
-                continue
-            value = max(0.0, value)
-            return_sum += value
-            stats.append(StatisticData(start=anchor, state=value, sum=return_sum))
-
+        stats = self._cumulative(periods, return_sum, last_ts)
         if not stats:
             return
-
-        self._append_current_month_anchor(stats, return_sum)
 
         label = zone_display_name(zone)
         name = f"{mp.display_name} Returned" + (f" ({label})" if label else "")
         self._add_external(return_id, "energy", name, stats)
 
     @staticmethod
-    def _append_current_month_anchor(stats: list[StatisticData], running_sum: float) -> None:
-        """Anchor the start of the current month at zero delta.
+    def _cumulative(
+        periods: list[tuple[datetime, float]],
+        base_sum: float,
+        last_ts: float | None,
+        *,
+        factor: float = 1.0,
+    ) -> list[StatisticData]:
+        """Build the points newer than ``last_ts``, with zero-delta month markers.
 
-        Without it the Energy Dashboard extrapolates forward from the last real
-        (end-of-month) point.
+        Each value is clamped with ``max(0, ...)`` so a correction row never drives
+        the sum backwards, then multiplied by ``factor`` (the price, for cost).
+
+        When resuming, a marker is rewritten at every month start after the
+        first new reading, up to now. An earlier import may have stored a marker
+        there, and a late month inserted before it would otherwise leave the
+        marker's stale, lower sum behind it: a negative step on the dashboard.
+        In the usual monthly flow that is just the current month's marker.
         """
+        new = [
+            (anchor, max(0.0, value) * factor)
+            for anchor, value in periods
+            if last_ts is None or anchor.timestamp() > last_ts
+        ]
+        if not new:
+            return []
+
         now = datetime.now(tz=UTC)
         current_month_start = datetime(now.year, now.month, 1, tzinfo=UTC)
-        if stats[-1]["start"] < current_month_start:
-            stats.append(StatisticData(start=current_month_start, state=0.0, sum=running_sum))
+        if last_ts is None:
+            # First run / full rebuild: only the current month needs a marker,
+            # and only if it falls after the last real point.
+            last_new = max(anchor for anchor, _ in new)
+            markers = [current_month_start] if last_new < current_month_start else []
+        else:
+            first_new = min(anchor for anchor, _ in new)
+            markers = _month_starts(first_new, current_month_start)
+
+        real_starts = {anchor for anchor, _ in new}
+        points = sorted(
+            new + [(marker, 0.0) for marker in markers if marker not in real_starts],
+            key=lambda point: point[0],
+        )
+        stats: list[StatisticData] = []
+        running = base_sum
+        for start, state in points:
+            running += state
+            stats.append(StatisticData(start=start, state=state, sum=running))
+        return stats
 
     def _add_external(
         self,

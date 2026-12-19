@@ -1,5 +1,6 @@
 """OAuth2 connector for PolEnergia API."""
 
+import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -70,8 +71,11 @@ class PolEnergiaConnector:
         self._owns_session: bool = session is None
         self._access_token: str | None = None
         self._token_expiry: datetime | None = None
-        self._code_verifier: str | None = None
-        self._code_challenge: str | None = None
+        # Overlapping logins (a "Check now" press during a scheduled poll, a
+        # statistics service during either) must not interleave: the identity
+        # server binds each authorization code to one PKCE verifier and one
+        # cookie-backed login session.
+        self._auth_lock = asyncio.Lock()
 
     async def __aenter__(self) -> "PolEnergiaConnector":
         """Open an owned session if one is needed."""
@@ -127,10 +131,15 @@ class PolEnergiaConnector:
         token and every poll performs a full login. See CLAUDE.md section 4;
         ``dev/check_offline_access.py`` re-runs the check.
         """
+        async with self._auth_lock:
+            return await self._authenticate(username, password)
+
+    async def _authenticate(self, username: str, password: str) -> bool:
+        """One login attempt. Callers hold ``_auth_lock``."""
         session = await self._ensure_session()
 
         try:
-            self._code_verifier, self._code_challenge = self._generate_pkce_pair()
+            code_verifier, code_challenge = self._generate_pkce_pair()
             state = secrets.token_urlsafe(16)
 
             auth_params = {
@@ -139,7 +148,7 @@ class PolEnergiaConnector:
                 "response_type": RESPONSE_TYPE,
                 "scope": SCOPE,
                 "state": state,
-                "code_challenge": self._code_challenge,
+                "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
                 "response_mode": "query",
             }
@@ -188,7 +197,9 @@ class PolEnergiaConnector:
                     returned_state = query_params.get("state", [None])[0]
                     if returned_state != state:
                         raise PolEnergiaAuthorizationError("State parameter mismatch (CSRF protection)")
-                    return await self._exchange_code_for_token(session, auth_code)
+                    return await self._exchange_code_for_token(
+                        session, auth_code, code_verifier
+                    )
 
                 error = query_params.get("error", [None])[0]
                 if error:
@@ -209,13 +220,13 @@ class PolEnergiaConnector:
             ) from err
 
     async def _exchange_code_for_token(
-        self, session: aiohttp.ClientSession, auth_code: str
+        self, session: aiohttp.ClientSession, auth_code: str, code_verifier: str
     ) -> bool:
         token_data = {
             "client_id": CLIENT_ID,
             "code": auth_code,
             "redirect_uri": REDIRECT_URI,
-            "code_verifier": self._code_verifier,
+            "code_verifier": code_verifier,
             "grant_type": "authorization_code",
         }
 

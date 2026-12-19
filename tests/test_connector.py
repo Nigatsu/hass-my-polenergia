@@ -5,7 +5,10 @@ through a stand-in that records what was sent and replays canned responses —
 no HTTP, and no Home Assistant, involved.
 """
 
+import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
+import hashlib
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -415,3 +418,53 @@ async def test_expired_token_is_not_refreshed_in_place(session: FakeSession) -> 
         await connector.get("accounts")
 
     assert session.grants() == ["authorization_code"]
+
+
+async def test_concurrent_logins_are_serialised(session: FakeSession) -> None:
+    """Overlapping logins run one after another, each with its own PKCE pair.
+
+    A "Check now" press during a scheduled poll used to interleave two logins on
+    one connector. The second overwrote the shared code verifier, the first
+    token exchange then failed, and HA opened a false reauth flow.
+    """
+    original_get = session.get
+
+    class _SlowResponse:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def __aenter__(self):
+            await asyncio.sleep(0)  # yield so the other login can try to run
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, *exc):
+            return await self._inner.__aexit__(*exc)
+
+    session.get = lambda *a, **kw: _SlowResponse(original_get(*a, **kw))
+    connector = PolEnergiaConnector(session=session)
+
+    results = await asyncio.gather(
+        connector.authenticate("user@example.com", "pw"),
+        connector.authenticate("user@example.com", "pw"),
+    )
+
+    assert results == [True, True]
+    kinds = [
+        "token" if "connect/token" in url else method for method, url, _ in session.calls
+    ]
+    assert kinds == ["GET", "POST", "token", "GET", "POST", "token"]
+
+    # Each token exchange carries the verifier matching its own login's challenge.
+    challenges = [
+        parse_qs(urlparse(kw["params"]["ReturnUrl"]).query)["code_challenge"][0]
+        for method, url, kw in session.calls
+        if method == "GET"
+    ]
+    verifiers = [
+        kw["data"]["code_verifier"]
+        for method, url, kw in session.calls
+        if "connect/token" in url
+    ]
+    for challenge, verifier in zip(challenges, verifiers, strict=True):
+        digest = hashlib.sha256(verifier.encode()).digest()
+        assert base64.urlsafe_b64encode(digest).decode().rstrip("=") == challenge

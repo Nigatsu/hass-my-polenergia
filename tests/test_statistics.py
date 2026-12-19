@@ -93,8 +93,10 @@ async def test_resume_continues_without_duplication(
 
     energy, _ = _streams(add_mock)
     sums = [point["sum"] for point in energy[f"{DOMAIN}:mp1_energy"]]
-    # Only March is new: 250 + 120 = 370, plus the current-month anchor.
-    assert sums == [370.0, 370.0]
+    # Only March is new: 250 + 120 = 370; every later month-start marker
+    # (up to the current month) carries the same sum.
+    assert sums[0] == 370.0
+    assert set(sums) == {370.0}
 
 
 async def test_cost_is_energy_times_price(
@@ -463,3 +465,141 @@ async def test_last_stat_sum_reads_the_recorder(
         return_value=await _run_in_executor({}),
     ):
         assert await coord._last_stat_sum("my_polenergia:mp1_energy") is None
+
+
+def _recorder_rows(rows):
+    """A get_instance stand-in whose executor job returns ``rows``."""
+    instance = MagicMock()
+    instance.async_add_executor_job = AsyncMock(return_value=rows)
+    return instance
+
+
+async def test_last_stat_sum_skips_trailing_month_marker(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """Resume from the last real reading, not from the zero-delta marker after it."""
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    marker = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
+    real = datetime(2026, 10, 30, 23, tzinfo=UTC).timestamp()
+    rows = {
+        "my_polenergia:mp1_energy": [
+            {"start": marker, "state": 0.0, "sum": 250.0},
+            {"start": real, "state": 80.0, "sum": 250.0},
+        ]
+    }
+    with patch(
+        "custom_components.my_polenergia.coordinator.get_instance",
+        return_value=_recorder_rows(rows),
+    ):
+        assert await coord._last_stat_sum("my_polenergia:mp1_energy") == (250.0, real)
+
+
+async def test_last_stat_sum_keeps_real_newest_row(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """A newest row that is a real reading (Warsaw midnight, not 00:00 UTC) is kept."""
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    newest = datetime(2026, 11, 29, 23, tzinfo=UTC).timestamp()
+    older = datetime(2026, 10, 30, 23, tzinfo=UTC).timestamp()
+    rows = {
+        "my_polenergia:mp1_energy": [
+            {"start": newest, "state": 90.0, "sum": 340.0},
+            {"start": older, "state": 80.0, "sum": 250.0},
+        ]
+    }
+    with patch(
+        "custom_components.my_polenergia.coordinator.get_instance",
+        return_value=_recorder_rows(rows),
+    ):
+        assert await coord._last_stat_sum("my_polenergia:mp1_energy") == (340.0, newest)
+
+
+async def test_late_month_after_marker_is_imported(
+    hass: HomeAssistant, mock_client, mock_config_entry, freezer
+) -> None:
+    """A month published after the current-month marker was stored still lands.
+
+    Dec 2: history up to October is imported, plus a Dec 1 marker. Dec 5: the
+    Nov 30 reading appears. It must be written, and the Dec 1 marker rewritten
+    with the new sum so the cumulative series never steps backwards.
+    """
+    freezer.move_to("2026-12-05 12:00:00+00:00")
+    october = datetime(2026, 10, 30, 23, tzinfo=UTC)  # "2026-10-31" Warsaw
+    november = datetime(2026, 11, 29, 23, tzinfo=UTC)  # "2026-11-30" Warsaw
+    mock_client.get_readings.return_value = [
+        make_reading(2026, 10, 80.0),
+        make_reading(2026, 11, 90.0),
+    ]
+    mock_client.get_readings.return_value[0].timestamp = october
+    mock_client.get_readings.return_value[1].timestamp = november
+
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    # What _last_stat_sum reports once it has skipped the stored Dec 1 marker.
+    coord._last_stat_sum = AsyncMock(return_value=(250.0, october.timestamp()))
+
+    with patch(_ADD_STATS) as add_mock:
+        await coord.import_statistics(make_data([make_measurement_point("mp1")]))
+
+    energy, cost = _streams(add_mock)
+    points = [(p["start"], p["state"], p["sum"]) for p in energy[f"{DOMAIN}:mp1_energy"]]
+    assert points == [
+        (november, 90.0, 340.0),
+        (datetime(2026, 12, 1, tzinfo=UTC), 0.0, 340.0),
+    ]
+    cost_points = cost[f"{DOMAIN}:mp1_cost"]
+    assert [p["start"] for p in cost_points] == [p[0] for p in points]
+
+
+async def test_statistics_fetch_logs_in_when_token_expired(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """The services and price rebuild run outside a refresh, on an expired token."""
+    mock_client.is_authenticated = False
+    mock_client.get_readings.return_value = [make_reading(2024, 1, 100.0)]
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord._last_stat_sum = AsyncMock(return_value=None)
+
+    order: list[str] = []
+    mock_client.authenticate.side_effect = lambda *a: order.append("login") or True
+    mock_client.get_readings.side_effect = lambda **kw: order.append("readings") or [
+        make_reading(2024, 1, 100.0)
+    ]
+
+    with patch(_ADD_STATS):
+        await coord.import_statistics(
+            make_data([make_measurement_point("mp1")]), full_rebuild=True
+        )
+
+    assert order == ["login", "readings"]
+
+
+async def test_statistics_fetch_skips_login_with_valid_token(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """Right after a refresh the token is still good: no second login."""
+    mock_client.get_readings.return_value = [make_reading(2024, 1, 100.0)]
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord._last_stat_sum = AsyncMock(return_value=None)
+
+    with patch(_ADD_STATS):
+        await coord.import_statistics(make_data([make_measurement_point("mp1")]))
+
+    mock_client.authenticate.assert_not_awaited()
+
+
+async def test_statistics_fetch_rejected_login_raises(
+    hass: HomeAssistant, mock_client, mock_config_entry
+) -> None:
+    """A rejected re-login surfaces to the caller (the service reports it)."""
+    from custom_components.my_polenergia.polenergia.errors import (
+        PolEnergiaAuthorizationError,
+    )
+
+    mock_client.is_authenticated = False
+    mock_client.authenticate.return_value = False
+    coord = _make_coordinator(hass, mock_client, mock_config_entry)
+    coord._last_stat_sum = AsyncMock(return_value=None)
+
+    with pytest.raises(PolEnergiaAuthorizationError):
+        await coord.import_statistics(make_data([make_measurement_point("mp1")]))
+    mock_client.get_readings.assert_not_awaited()

@@ -40,6 +40,8 @@ async def test_diagnostics_redacts_pii_and_reports_tariff_evidence(
 
     assert result["data"]["measurement_points"][0]["address"] == "**REDACTED**"
     assert result["data"]["measurement_points"][0]["ppe"] == "**REDACTED**"
+    assert result["data"]["customer_number"] == "**REDACTED**"
+    assert result["entry_data"]["customer_number"] == "**REDACTED**"
     assert result["data"]["measurement_points"][0]["tariff"] == "G11"
     assert result["data"]["measurement_points"][0]["zone_count"] == 1
 
